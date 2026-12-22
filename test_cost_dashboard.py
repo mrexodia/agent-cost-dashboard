@@ -172,6 +172,86 @@ class StandardSessionMetadataTests(unittest.TestCase):
             self.assertEqual(stats["messages"], 1)
             self.assertEqual(stats["total_tokens"], 12)
 
+    def test_omp_fork_counts_only_new_usage(self):
+        def reply(entry_id, parent_id, second, usage):
+            return {
+                "type": "message",
+                "id": entry_id,
+                "parentId": parent_id,
+                "timestamp": f"2026-08-09T10:00:{second:02d}Z",
+                "message": {"role": "assistant", "model": "test", "usage": usage},
+            }
+
+        usage = {
+            "input": 100,
+            "output": 10,
+            "orchestration": {"input": 40, "output": 4},
+            "cost": {"total": 0.01},
+        }
+        new_usage = {"input": 200, "output": 20, "cost": {"total": 0.02}}
+        header = {"type": "session", "id": "original", "cwd": "/work"}
+        files = {
+            "2026-08-09T10-00-00-000Z_original.jsonl": [
+                header,
+                reply("a", None, 1, usage),
+            ],
+            # omp fills in a missing totalTokens when it copies a reply.
+            "2026-08-09T10-00-01-500Z_fork.jsonl": [
+                dict(header, id="fork", parentSession="original"),
+                reply("a", None, 1, dict(usage, totalTokens=154)),
+                reply("b", "a", 2, new_usage),
+            ],
+        }
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            cost_dashboard.SESSION_REGISTRY, clear=True
+        ):
+            for name, records in files.items():
+                Path(temp_dir, name).write_text(
+                    "\n".join(json.dumps(record) for record in records),
+                    encoding="utf-8",
+                )
+            stats = cost_dashboard.analyze_project(Path(temp_dir), "omp")
+
+        self.assertEqual(stats["total_tokens"], 330)
+        self.assertEqual(stats["total_messages"], 2)
+        self.assertAlmostEqual(stats["total_cost"], 0.03)
+
+    def test_omp_fork_keeps_new_subagent_usage_but_skips_copied_subagents(self):
+        def records(session_id, tokens):
+            return [
+                {"type": "session", "id": session_id},
+                {
+                    "type": "message",
+                    "id": "a",
+                    "timestamp": "2026-08-09T10:00:01Z",
+                    "message": {"role": "assistant", "usage": {"input": tokens}},
+                },
+            ]
+
+        with tempfile.TemporaryDirectory() as temp_dir, patch.dict(
+            cost_dashboard.SESSION_REGISTRY, clear=True
+        ):
+            project = Path(temp_dir)
+            parent, fork = project / "1-parent", project / "2-fork"
+            for path in (parent, fork):
+                self.write_session(project, records(path.name, 110)).rename(
+                    path.with_suffix(".jsonl")
+                )
+                path.mkdir()
+
+            # All main replies are copies, but the fork has a new worker.
+            self.write_session(fork, records("worker", 220))
+            stats = cost_dashboard.analyze_project(project, "omp")
+            self.assertEqual(stats["total_tokens"], 330)
+            self.assertEqual([s["uid"] for s in stats["sessions"]], ["1-parent", "2-fork"])
+            self.assertEqual(stats["sessions"][1]["subagent_sessions"][0]["uid"], "worker")
+
+            # The same worker in both artifact directories is still one call.
+            self.write_session(parent, records("worker", 220))
+            stats = cost_dashboard.analyze_project(project, "omp")
+            self.assertEqual(stats["total_tokens"], 330)
+            self.assertEqual(stats["total_messages"], 2)
+
     def test_pi_session_metadata_on_first_line_still_works(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             project_dir = Path(temp_dir)
