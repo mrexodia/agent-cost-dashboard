@@ -996,13 +996,19 @@ def get_project_path_from_jsonl(project_dir, source_type: str = "standard"):
     return project_dir.name
 
 
-def analyze_jsonl_file(filepath: Path) -> SessionStats:
-    """Analyze a single JSONL file and return stats."""
+def analyze_jsonl_file(
+    filepath: Path, seen_calls: set | None = None, *, subagent: bool = False
+) -> SessionStats:
+    """Analyze a single JSONL file and return stats.
+
+    Replies already in seen_calls are skipped, and new ones are added to it.
+    """
     stats = create_session_stats()
 
     last_request_ts = None  # Timestamp of last user message or toolResult
     pending_tool_calls = {}  # tool_call_id -> {"name": str, "timestamp": datetime}
     cwd = ""
+    worker_id = None
 
     try:
         with open(filepath, "r", encoding="utf-8", errors="replace") as f:
@@ -1011,6 +1017,10 @@ def analyze_jsonl_file(filepath: Path) -> SessionStats:
                     data = json.loads(line.strip())
                     if data.get("type") == "session":
                         cwd = data.get("cwd", cwd)
+                        # Copied workers keep their session ID. A /tan clone
+                        # inherits the main transcript and shares its call IDs.
+                        if subagent and data.get("forkTrigger") != "tan":
+                            worker_id = data.get("id") or filepath
                         continue
                     if data.get("type") != "message" or "message" not in data:
                         continue
@@ -1021,6 +1031,23 @@ def analyze_jsonl_file(filepath: Path) -> SessionStats:
 
                     # Process assistant messages (with or without usage)
                     if role == "assistant":
+                        if seen_calls is not None and ts and data.get("id"):
+                            # omp may fill in totalTokens on a copy, so leave it out.
+                            usage = msg.get("usage") or {}
+                            call = (
+                                worker_id,
+                                data["id"],
+                                data.get("parentId"),
+                                ts,
+                                msg.get("model"),
+                                usage.get("input"),
+                                usage.get("output"),
+                            )
+                            if call in seen_calls:
+                                last_request_ts = None
+                                continue
+                            seen_calls.add(call)
+
                         # Calculate LLM time for this call
                         llm_delta = 0
                         if ts and last_request_ts:
@@ -2093,9 +2120,23 @@ def analyze_project(
     if not jsonl_files:
         return None
 
+    # OMP filenames normally start with the creation time, so the original
+    # precedes its copies. Forks can also copy the subagent directory.
+    seen_calls = set()
+
+    def analyze(filepath: Path) -> SessionStats:
+        if agent_cmd == "omp":
+            return analyze_jsonl_file(
+                filepath, seen_calls, subagent=filepath.parent != project_dir
+            )
+        return analyze_session_file(filepath, source_type)
+
     for filepath in sorted(jsonl_files):
-        stats = analyze_session_file(filepath, source_type)
-        if stats["messages"] == 0:
+        stats = analyze(filepath)
+        # A fork with no new replies can still have billable subagents.
+        if stats["messages"] == 0 and not (
+            agent_cmd == "omp" and filepath.with_suffix("").is_dir()
+        ):
             continue
 
         duration = (
@@ -2113,7 +2154,7 @@ def analyze_project(
         if subagent_dir.exists() and subagent_dir.is_dir():
             # Find all JSONL files in the subagent directory
             for sub_jsonl in sorted(subagent_dir.rglob("*.jsonl")):
-                sub_stats = analyze_session_file(sub_jsonl, source_type)
+                sub_stats = analyze(sub_jsonl)
                 if sub_stats["messages"] > 0:
                     sub_duration = (
                         (sub_stats["end"] - sub_stats["start"]).total_seconds()
@@ -2141,6 +2182,9 @@ def analyze_project(
                     SESSION_REGISTRY[sub_uid] = sub_session
                     subagent_sessions.append(sub_session)
                     accumulate_session_into_project(project_stats, sub_stats)
+
+        if not stats["messages"] and not subagent_sessions:
+            continue
 
         # Get UID from file or generate random one
         session_uid = get_session_id_from_file(str(filepath), source_type) or str(
