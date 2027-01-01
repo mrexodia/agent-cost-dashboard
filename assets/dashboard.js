@@ -203,7 +203,9 @@ let sessionsSort = { field: 'start', asc: false };
 function escapeHtml(text) {
     const div = document.createElement('div');
     div.textContent = text;
-    return div.innerHTML;
+    // innerHTML leaves quotes as they are, and the result is also used inside
+    // attributes, where a bare quote would end the value early.
+    return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
 }
 
 function formatFullNumber(value) {
