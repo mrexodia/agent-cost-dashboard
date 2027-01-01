@@ -124,6 +124,16 @@ ANTIGRAVITY_MODEL_ID_MAP = {
     1319: "Gemini 3.8 Flash (Medium)",
     1320: "Gemini 3.8 Flash (Low)",
     1322: "Gemini 3.8 Flash",
+    1402: "Claude Opus 5.5 (High)",
+    # Early releases labelled these "Gemini 4 Neon (High)" and so on; these are
+    # the names the current ones record.
+    1427: "Gemini Carbon (High)",
+    1525: "Gemini Hydrogen (High)",
+    1532: "Gemini Neon (High)",
+    1533: "Gemini Neon (Medium)",
+    1535: "Gemini Neon (XHigh)",
+    1556: "Gemini Helium (High)",
+    1558: "Gemini Helium (Low)",
 }
 
 
@@ -197,6 +207,58 @@ def get_cost_rates(model: str) -> dict[str, float] | None:
     return COST_MAP.get(best_pattern) if best_pattern else None
 
 
+def read_model_names(conn: sqlite3.Connection) -> dict[int, tuple[str, str]]:
+    """Read the names a conversation recorded for the model ids it used.
+
+    Each gen_metadata record describes one model call. Its f1 submessage holds
+    the numeric model id (f3) next to the display name (f21, "Gemini Neon
+    (High)") and the API name (f19, "gemini-4-neon").
+
+    Returns {id: (display name, API name)}, which is empty for a database
+    without the table.
+    """
+    names = {}
+    try:
+        rows = conn.execute("SELECT data FROM gen_metadata WHERE data IS NOT NULL")
+        for (blob,) in rows:
+            if not isinstance(blob, bytes):
+                continue
+            model_id, label, api_name = 0, "", ""
+            for outer_num, outer_wire, call in decode_protobuf(blob):
+                if outer_num != 1 or outer_wire != 2:
+                    continue
+                for num, wire, value in decode_protobuf(call):
+                    if num == 3 and wire == 0:
+                        model_id = value
+                    elif num == 21 and wire == 2:
+                        label = value.decode("utf-8", "replace")
+                    elif num == 19 and wire == 2:
+                        api_name = value.decode("utf-8", "replace")
+            if model_id and label:
+                # Some records omit the API name; keep the one already seen.
+                api_name = api_name or names.get(model_id, ("", ""))[1]
+                names[model_id] = (label, api_name)
+    except sqlite3.Error:
+        pass
+    return names
+
+
+def resolve_model_name(
+    model_id: int, recorded: dict[int, tuple[str, str]]
+) -> str | None:
+    """The display name of a model id, or None when nothing names it.
+
+    ANTIGRAVITY_MODEL_ID_MAP comes first, so that a model keeps a single name
+    even where releases labelled it differently. An id the table lacks gets the
+    name its own conversation recorded (see read_model_names).
+    """
+    return (
+        ANTIGRAVITY_MODEL_ID_MAP.get(model_id)
+        or recorded.get(model_id, ("", ""))[0]
+        or None
+    )
+
+
 def session_cost(path: str) -> tuple[int, float]:
     """Calculate total tokens and cost for a single Antigravity .db session file."""
     stats = session_token_stats(path)
@@ -225,6 +287,7 @@ def session_token_stats(path: str) -> dict:
             "SELECT step_type, metadata FROM steps WHERE step_type IN (15, 23)"
         )
         rows = cur.fetchall()
+        recorded_models = read_model_names(conn)
         conn.close()
     except Exception as e:
         return res
@@ -244,12 +307,12 @@ def session_token_stats(path: str) -> dict:
                 reasoning_tok = d.get(9, 0)
                 total_tok = input_tok + output_tok + cached_tok
 
-                model_name = ANTIGRAVITY_MODEL_ID_MAP.get(
-                    mid, f"Antigravity Model {mid}" if mid else "Gemini Flash"
+                name = resolve_model_name(mid, recorded_models) or (
+                    f"Antigravity Model {mid}" if mid else "Gemini Flash"
                 )
-                res["model"] = model_name
+                res["model"] = name
 
-                rates = get_cost_rates(model_name)
+                rates = get_cost_rates(name)
                 turn_cost = 0.0
                 if rates:
                     turn_cost = (

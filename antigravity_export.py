@@ -18,7 +18,8 @@ from urllib.parse import unquote, urlparse
 from antigravity_cost import (
     decode_protobuf,
     get_cost_rates,
-    ANTIGRAVITY_MODEL_ID_MAP,
+    read_model_names,
+    resolve_model_name,
 )
 
 
@@ -202,6 +203,7 @@ def extract_step_token_map(db_path: Path) -> dict[int, dict]:
 
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        recorded_models = read_model_names(conn)
         cur = conn.cursor()
         cur.execute(
             "SELECT idx, step_type, metadata FROM steps WHERE step_type IN (15, 23)"
@@ -219,10 +221,10 @@ def extract_step_token_map(db_path: Path) -> dict[int, dict]:
                     out_tok = d.get(3, 0)
                     cached_tok = d.get(5, 0)
                     reason_tok = d.get(9, 0)
-                    model_name = ANTIGRAVITY_MODEL_ID_MAP.get(
-                        mid, f"Antigravity Model {mid}" if mid else "Gemini Flash"
+                    name = resolve_model_name(mid, recorded_models) or (
+                        f"Antigravity Model {mid}" if mid else "Gemini Flash"
                     )
-                    rates = get_cost_rates(model_name)
+                    rates = get_cost_rates(name)
                     cost = 0.0
                     if rates:
                         cost = (
@@ -232,7 +234,7 @@ def extract_step_token_map(db_path: Path) -> dict[int, dict]:
                         ) / 1e6
 
                     token_map[idx] = {
-                        "model": model_name,
+                        "model": name,
                         "input": in_tok,
                         "output": out_tok,
                         "cached": cached_tok,

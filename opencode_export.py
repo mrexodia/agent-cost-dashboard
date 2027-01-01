@@ -83,11 +83,24 @@ def tool_display_name(part: dict) -> str:
     OpenCode files input it could not parse under a synthetic "invalid" tool and
     keeps the real name next to the parse error, so show the real one.
     """
-    name = part.get("tool")
+    name = part.get("tool") or part.get("name")
     if name and name != "invalid":
         return name
     original = ((part.get("state") or {}).get("input") or {}).get("tool")
     return original or name or "unknown"
+
+
+def tool_output(state: dict) -> str:
+    """A tool's output: a string, or in OpenCode 2 a list of content blocks."""
+    output = state.get("output")
+    if output:
+        return str(output)
+    blocks = state.get("content")
+    if not isinstance(blocks, list):
+        return ""
+    return "\n".join(
+        str(block.get("text") or "") for block in blocks if isinstance(block, dict)
+    )
 
 
 def render_tool(part: dict) -> str:
@@ -98,7 +111,7 @@ def render_tool(part: dict) -> str:
 
     body = [f'<div class="tool-call">']
     label = escape(name)
-    if name != (part.get("tool") or name):
+    if name != (part.get("tool") or part.get("name") or name):
         label += ' <span class="tool-status">(invalid input)</span>'
     elif status not in ("completed", "unknown"):
         label += f' <span class="tool-status">{escape(status)}</span>'
@@ -114,8 +127,10 @@ def render_tool(part: dict) -> str:
             )
         body.append(f'<div class="tool-body">{rendered_input}</div>')
 
-    output = state.get("output")
+    output = tool_output(state)
     error = state.get("error")
+    if isinstance(error, dict):
+        error = error.get("message") or error
     if output or error:
         body.append('<div class="tool-result">')
         body.append('<div class="res-header">Result</div>')
@@ -257,9 +272,25 @@ def load_session(session_id: str, db_path: Path = DB_PATH) -> tuple[dict, list]:
     """Load one session's metadata, messages and tool parts from the database."""
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
+        # OpenCode 2 renamed the tables, keeps a message's role in a `type`
+        # column instead of the payload, and numbers messages and parts.
+        v2 = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'session_v2'"
+        ).fetchone()
+        if v2:
+            session_table, message_table, part_table = (
+                "session_v2",
+                "session_message",
+                "session_part",
+            )
+            role, message_order, part_order = "type", "seq", "ordinal"
+        else:
+            session_table, message_table, part_table = "session", "message", "part"
+            role, message_order, part_order = "NULL", "time_created", "time_created"
+
         row = conn.execute(
             "SELECT directory, title, agent, model, time_created, time_updated"
-            " FROM session WHERE id = ?",
+            f" FROM {session_table} WHERE id = ?",
             (session_id,),
         ).fetchone()
         if not row:
@@ -275,9 +306,9 @@ def load_session(session_id: str, db_path: Path = DB_PATH) -> tuple[dict, list]:
         }
 
         messages = []
-        for message_id, created, data in conn.execute(
-            "SELECT id, time_created, data FROM message WHERE session_id = ?"
-            " ORDER BY time_created",
+        for message_id, created, message_role, data in conn.execute(
+            f"SELECT id, time_created, {role}, data FROM {message_table}"
+            f" WHERE session_id = ? ORDER BY {message_order}",
             (session_id,),
         ):
             try:
@@ -288,14 +319,16 @@ def load_session(session_id: str, db_path: Path = DB_PATH) -> tuple[dict, list]:
                 # The payload carries no id of its own; the column does.
                 payload["_id"] = message_id
                 payload["_created"] = created
+                if message_role:
+                    payload["role"] = message_role
                 messages.append(payload)
 
         # Parts arrive keyed by message, and their ordering is not guaranteed,
-        # so sort each message's parts by creation time before rendering.
+        # so sort each message's parts before rendering.
         parts_by_message: dict[str, list[dict]] = {}
         for message_id, created, data in conn.execute(
-            "SELECT message_id, time_created, data FROM part WHERE session_id = ?"
-            " ORDER BY time_created",
+            f"SELECT message_id, time_created, data FROM {part_table}"
+            f" WHERE session_id = ? ORDER BY {part_order}",
             (session_id,),
         ):
             try:
@@ -319,6 +352,9 @@ def render_message(message: dict) -> str:
         return ""
 
     reasoning, text, tools = [], [], []
+    # OpenCode 2 keeps what the user typed on the message itself.
+    if isinstance(message.get("text"), str) and message["text"].strip():
+        text.append(message["text"].strip())
     for part in message.get("_parts") or []:
         part_type = part.get("type")
         if part_type == "text":

@@ -1,4 +1,7 @@
+import contextlib
+import io
 import json
+import pickle
 import sqlite3
 import tempfile
 import unittest
@@ -357,12 +360,36 @@ class AntigravitySessionTests(unittest.TestCase):
     than shipping a binary fixture.
     """
 
-    def build_db(self, path: Path, steps: list[tuple]) -> None:
+    def build_db(
+        self, path: Path, steps: list[tuple], workspace_uri=None, recorded_models=()
+    ) -> None:
         conn = sqlite3.connect(path)
         conn.execute(
             "CREATE TABLE steps (idx integer, step_type integer, status integer,"
             " metadata blob, step_payload blob)"
         )
+        if recorded_models:
+            conn.execute("CREATE TABLE gen_metadata (idx integer, data blob)")
+            for idx, (model_id, label, api_name) in enumerate(recorded_models):
+                call = (
+                    field_varint(3, model_id)
+                    + field_text(19, api_name)
+                    + field_text(21, label)
+                )
+                conn.execute(
+                    "INSERT INTO gen_metadata VALUES (?, ?)",
+                    (idx, field_bytes(2, b"prompt") + field_bytes(1, call)),
+                )
+        if workspace_uri is not None:
+            conn.execute("CREATE TABLE trajectory_metadata_blob (id text, data blob)")
+            record = (
+                field_bytes(1, field_text(1, workspace_uri))
+                + field_text(3, "a-trajectory-id")
+                + field_text(7, workspace_uri)
+            )
+            conn.execute(
+                "INSERT INTO trajectory_metadata_blob VALUES ('main', ?)", (record,)
+            )
         for idx, (step_type, status, metadata, payload) in enumerate(steps):
             conn.execute(
                 "INSERT INTO steps VALUES (?,?,?,?,?)",
@@ -430,7 +457,9 @@ class AntigravitySessionTests(unittest.TestCase):
                 [self.usage_step(1322, 1000, 300, 16000, 100, 100, 105)],
             )
 
-            stats = cost_dashboard.analyze_antigravity_db_file(path)
+            # Those are the built-in rates; models.json may list other ones.
+            with patch.object(cost_dashboard, "_OPENROUTER_PRICING", {}):
+                stats = cost_dashboard.analyze_antigravity_db_file(path)
 
             expected = (1000 * 0.50 + 300 * 3.00 + 16000 * 0.05) / 1_000_000
             self.assertAlmostEqual(stats["cost_total"], expected, places=9)
@@ -468,6 +497,118 @@ class AntigravitySessionTests(unittest.TestCase):
             stats = cost_dashboard.analyze_antigravity_db_file(path)
 
             self.assertEqual(stats["cwd"], "/workspace/project")
+
+    def models_of(self, model_id: int, recorded_models=(), pricing=None) -> dict:
+        """Models of a one-call conversation, priced from `pricing` (an
+        OpenRouter table) or else the built-in rates, never models.json."""
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch.object(cost_dashboard, "_OPENROUTER_PRICING", pricing or {}),
+        ):
+            path = Path(temp_dir) / "conv.db"
+            self.build_db(
+                path,
+                [self.usage_step(model_id, 1_000_000, 1_000_000, 0, 0, 100, 105)],
+                recorded_models=recorded_models,
+            )
+            return cost_dashboard.analyze_antigravity_db_file(path)["models"]
+
+    def test_unlisted_model_is_named_by_its_own_conversation(self):
+        models = self.models_of(
+            9001, [(9001, "Gemini Xenon (High)", "gemini-5-xenon")]
+        )
+        self.assertEqual(list(models), ["Gemini Xenon (High)"])
+
+    def test_listed_model_keeps_one_name_across_releases(self):
+        # Early releases recorded id 1532 as "Gemini 4 Neon (High)".
+        models = self.models_of(1532, [(1532, "Gemini 4 Neon (High)", "gemini-4-neon")])
+        self.assertEqual(list(models), ["Gemini Neon (High)"])
+
+    def test_model_nothing_names_keeps_its_number(self):
+        models = self.models_of(9001, [(9002, "Some Other Model", "other")])
+        self.assertEqual(list(models), ["Antigravity Model 9001"])
+
+    def test_unpriced_display_name_is_priced_by_its_api_name(self):
+        # $5/M input and $25/M output on claude-opus-4-6.
+        models = self.models_of(9001, [(9001, "Mystery (High)", "claude-opus-4-6")])
+        self.assertAlmostEqual(models["Mystery (High)"]["cost"], 30.0, places=6)
+
+    def test_record_without_an_api_name_keeps_the_earlier_one(self):
+        models = self.models_of(
+            9001,
+            [(9001, "Mystery (High)", "claude-opus-4-6"), (9001, "Mystery (High)", "")],
+        )
+        self.assertAlmostEqual(models["Mystery (High)"]["cost"], 30.0, places=6)
+
+    def test_versionless_name_falls_back_to_the_latest_entry(self):
+        # Neither "gemini-neon" nor the recorded variant is listed.
+        pricing = {
+            "gemini-neon-latest": {
+                "input": 3.0,
+                "output": 15.0,
+                "cache_read": 0.15,
+                "cache_write": 0.0,
+            }
+        }
+        models = self.models_of(
+            1532, [(1532, "Gemini Neon (High)", "gemini-4-neon-c")], pricing
+        )
+        self.assertAlmostEqual(models["Gemini Neon (High)"]["cost"], 18.0, places=6)
+
+    def tool_argument(self, text: str) -> bytes:
+        """A step payload with `text` in f140.f1.f2, where tool arguments go."""
+        return field_bytes(140, field_bytes(1, field_text(2, text)))
+
+    def test_workspace_is_read_from_the_conversation_metadata(self):
+        cases = {
+            "file:///C:/CodeBlocks/project": "C:\\CodeBlocks\\project",
+            "file:///c:/Code%20Blocks/my%20project": "C:\\Code Blocks\\my project",
+            "file:///home/me/project": "/home/me/project",
+        }
+        for uri, expected in cases.items():
+            with self.subTest(uri=uri), tempfile.TemporaryDirectory() as temp_dir:
+                path = Path(temp_dir) / "conv.db"
+                # Tool arguments in the steps must not outvote the metadata.
+                steps = [
+                    (132, 3, b"", self.tool_argument("/somewhere/else/notes.md")),
+                    (132, 3, b"", self.tool_argument("/somewhere/else/notes.md")),
+                    self.usage_step(1020, 1, 1, 0, 0, 100, 101),
+                ]
+                self.build_db(path, steps, workspace_uri=uri)
+
+                stats = cost_dashboard.analyze_antigravity_db_file(path)
+
+                self.assertEqual(stats["cwd"], expected)
+
+    def test_windows_workspace_is_read_from_step_payload(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "conv.db"
+            workspace = field_bytes(28, field_text(2, "c:/code/project"))
+            self.build_db(path, [(15, 3, b"", workspace)])
+
+            stats = cost_dashboard.analyze_antigravity_db_file(path)
+
+            self.assertEqual(stats["cwd"], "C:\\code\\project")
+
+    def test_file_contents_are_not_mistaken_for_a_workspace(self):
+        # File bodies land in the same slot as paths, and a source comment
+        # starts with a slash just like a POSIX path does.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "conv.db"
+            self.build_db(
+                path,
+                [
+                    (132, 3, b"", self.tool_argument("//! Cold-store regeneration")),
+                    (132, 3, b"", self.tool_argument("/** The home. */\nclass Home {}")),
+                    (132, 3, b"", self.tool_argument("// Verify explicit operator")),
+                    (132, 3, b"", self.tool_argument("/usr/bin/env\npython")),
+                    (132, 3, b"", self.tool_argument("git status -sb")),
+                ],
+            )
+
+            stats = cost_dashboard.analyze_antigravity_db_file(path)
+
+            self.assertEqual(stats["cwd"], "")
 
     def test_session_id_comes_from_the_database_filename(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -820,6 +961,367 @@ class OpenCodeSessionTests(unittest.TestCase):
             # fixture sets two seconds after the window opened.
             self.assertEqual(stats["start"].isoformat(), "2023-11-14T22:13:22+00:00")
             self.assertEqual(stats["end"].isoformat(), "2023-11-14T22:13:22+00:00")
+
+
+class OpenCodeV2SessionTests(unittest.TestCase):
+    """OpenCode 2 renamed its tables and moved the role, model, tool name and
+    tool timings; these build a miniature database in that layout."""
+
+    BASE_MS = 1_700_000_000_000
+
+    def build_db(self, path: Path, messages, parts=()) -> None:
+        conn = sqlite3.connect(path)
+        conn.execute(
+            "CREATE TABLE session_v2 (id text, directory text, title text,"
+            " agent text, model text, time_created integer, time_updated integer)"
+        )
+        conn.execute(
+            "CREATE TABLE session_message (id text, session_id text, type text,"
+            " seq integer, time_created integer, data text)"
+        )
+        conn.execute(
+            "CREATE TABLE session_part (message_id text, session_id text,"
+            " ordinal integer, type text, time_created integer, data text)"
+        )
+        conn.execute(
+            "INSERT INTO session_v2 VALUES (?,?,?,?,?,?,?)",
+            (
+                "ses_v2",
+                "/workspace/v2",
+                "A title",
+                "build",
+                json.dumps({"id": "claude-opus-4-6"}),
+                self.BASE_MS,
+                self.BASE_MS + 60_000,
+            ),
+        )
+        conn.executemany(
+            "INSERT INTO session_message VALUES (?,'ses_v2',?,?,?,?)",
+            [
+                (f"msg_{seq}", kind, seq, self.BASE_MS + seq, json.dumps(data))
+                for seq, (kind, data) in enumerate(messages)
+            ],
+        )
+        conn.executemany(
+            "INSERT INTO session_part VALUES (?,'ses_v2',?,?,?,?)",
+            [
+                (message_id, ordinal, data["type"], self.BASE_MS, json.dumps(data))
+                for ordinal, (message_id, data) in enumerate(parts)
+            ],
+        )
+        conn.commit()
+        conn.close()
+
+    def reply(self, input_, output, cache_read=0, offset_ms=0):
+        return {
+            "model": {"id": "claude-opus-4-6", "providerID": "anthropic"},
+            "cost": 0,
+            "tokens": {
+                "input": input_,
+                "output": output,
+                "reasoning": 0,
+                "cache": {"read": cache_read, "write": 0},
+            },
+            "time": {
+                "created": self.BASE_MS + offset_ms,
+                "completed": self.BASE_MS + offset_ms + 2000,
+            },
+        }
+
+    def tool(self, name, status="completed", **state):
+        return {
+            "type": "tool",
+            "name": name,
+            "state": {"status": status, **state},
+            "time": {
+                "created": self.BASE_MS,
+                "ran": self.BASE_MS + 1000,
+                "completed": self.BASE_MS + 1500,
+            },
+        }
+
+    def test_replies_and_compactions_are_counted_but_other_messages_are_not(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "opencode.db"
+            compaction = self.reply(1_000_000, 0)
+            del compaction["time"]["completed"]
+            self.build_db(
+                path,
+                [
+                    ("user", {"text": "hello", "time": {"created": self.BASE_MS}}),
+                    ("assistant", self.reply(1_000_000, 1_000_000, 500)),
+                    ("compaction", compaction),
+                    ("idle", {"outcome": "succeeded"}),
+                ],
+            )
+
+            # Price from the built-in rates, whatever models.json lists.
+            with patch.object(cost_dashboard, "_OPENROUTER_PRICING", {}):
+                projects = cost_dashboard.analyze_opencode_db(path, "opencode")
+            self.assertEqual([p["name"] for p in projects], ["/workspace/v2"])
+            session = projects[0]["sessions"][0]
+            self.assertEqual(session["uid"], "ses_v2")
+            self.assertEqual(session["messages"], 2)
+            self.assertEqual(session["input_tokens"], 2_000_000)
+            self.assertEqual(session["output_tokens"], 1_000_000)
+            self.assertEqual(session["cache_read_tokens"], 500)
+            self.assertEqual(session["llm_time"], 2.0)
+            # The model comes from data.model.id: $5/M input, $25/M output,
+            # $0.50/M cache read on claude-opus-4-6.
+            self.assertAlmostEqual(session["cost"], 10.00 + 25.00 + 0.00025, places=6)
+
+    def test_tools_are_named_and_timed_from_the_part(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "opencode.db"
+            self.build_db(
+                path,
+                [("assistant", self.reply(10, 10))],
+                [
+                    ("msg_0", self.tool("shell")),
+                    ("msg_0", self.tool("shell", status="error")),
+                    ("msg_0", {"type": "text", "text": "done"}),
+                ],
+            )
+
+            session = cost_dashboard.analyze_opencode_db(path, "opencode")[0][
+                "sessions"
+            ][0]
+            self.assertEqual(session["tools"]["shell"]["calls"], 2)
+            self.assertEqual(session["tools"]["shell"]["errors"], 1)
+            # Timed from when each call ran (not when it was requested) to completion.
+            self.assertEqual(session["tool_time"], 1.0)
+
+    def test_transcript_export(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "opencode.db"
+            self.build_db(
+                path,
+                [
+                    ("user", {"text": "please <fix> it"}),
+                    ("assistant", self.reply(10, 10)),
+                    ("idle", {"outcome": "succeeded"}),
+                ],
+                [
+                    ("msg_1", {"type": "text", "text": "on it"}),
+                    (
+                        "msg_1",
+                        self.tool(
+                            "shell",
+                            input={"command": "make"},
+                            content=[{"type": "text", "text": "built ok"}],
+                        ),
+                    ),
+                    (
+                        "msg_1",
+                        self.tool(
+                            "grep",
+                            status="error",
+                            error={"type": "tool.execution", "message": "no such dir"},
+                        ),
+                    ),
+                ],
+            )
+
+            info, messages = opencode_export.load_session("ses_v2", path)
+            rendered = opencode_export.build_html(info, messages)
+
+        self.assertEqual([m["role"] for m in messages], ["user", "assistant", "idle"])
+        self.assertIn("please &lt;fix&gt; it", rendered)
+        self.assertIn("on it", rendered)
+        self.assertIn("built ok", rendered)
+        self.assertIn('<div class="res-body error">no such dir</div>', rendered)
+        self.assertEqual(rendered.count('class="message msg-'), 2)
+        self.assertIn("claude-opus-4-6", rendered)
+
+
+class SessionCacheTests(unittest.TestCase):
+    """Parsed sessions are reused until their file changes."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.cache_file = self.root / "cache" / "sessions.pickle"
+        self.pi = self.root / "pi"
+        self.omp = self.root / "omp"
+        patches = [
+            patch.object(
+                cost_dashboard,
+                "SESSIONS_DIRS",
+                [(self.pi, "pi", "standard"), (self.omp, "omp", "standard")],
+            ),
+            patch.object(cost_dashboard, "SESSION_CACHE", None),
+            patch.dict(cost_dashboard.SESSION_REGISTRY, clear=True),
+        ]
+        for item in patches:
+            item.start()
+            self.addCleanup(item.stop)
+
+    def use_cache(self) -> None:
+        """Start the cache the way a freshly started dashboard would."""
+        cost_dashboard.SESSION_CACHE = cost_dashboard.SessionCache(self.cache_file)
+
+    def reply(self, reply_id: str, tokens: int, second: int = 1) -> dict:
+        return {
+            "type": "message",
+            "id": reply_id,
+            "timestamp": f"2026-08-09T10:00:{second:02d}Z",
+            "message": {
+                "role": "assistant",
+                "model": "claude-opus-4-6",
+                "usage": {"input": tokens, "cost": {"total": tokens / 100}},
+            },
+        }
+
+    def write(self, path: Path, session_id: str, replies: list[dict]) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        records = [{"type": "session", "id": session_id, "cwd": "/work"}, *replies]
+        path.write_text(
+            "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8"
+        )
+        return path
+
+    def append(self, path: Path, reply: dict) -> None:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(reply) + "\n")
+
+    def totals(self) -> tuple:
+        projects, stats = cost_dashboard.collect_all_stats()
+        return (
+            stats["total_sessions"],
+            stats["total_messages"],
+            stats["total_tokens"],
+            round(stats["total_cost"], 6),
+            {day: d["messages"] for day, d in stats["daily_stats"].items()},
+            sorted(s["uid"] for p in projects for s in p["sessions"]),
+        )
+
+    def uncached_totals(self) -> tuple:
+        with patch.object(cost_dashboard, "SESSION_CACHE", None):
+            return self.totals()
+
+    def count_parses(self, name: str = "parse_session_file"):
+        return patch.object(cost_dashboard, name, wraps=getattr(cost_dashboard, name))
+
+    def test_a_file_is_parsed_again_only_after_it_changes(self):
+        old = self.write(self.pi / "proj" / "old.jsonl", "old", [self.reply("a", 100)])
+        new = self.write(self.pi / "proj" / "new.jsonl", "new", [self.reply("a", 200)])
+        self.use_cache()
+
+        with self.count_parses() as parse:
+            first = self.totals()
+            self.assertEqual(parse.call_count, 2)
+            self.assertEqual(self.totals(), first)
+            self.assertEqual(parse.call_count, 2)
+
+            self.append(new, self.reply("b", 50, second=2))
+            self.assertEqual(self.totals()[:3], (2, 3, 350))
+            self.assertEqual([c.args[0] for c in parse.call_args_list[2:]], [new])
+
+        self.assertEqual(first[:3], (2, 2, 300))
+        self.assertEqual(self.totals(), self.uncached_totals())
+        self.assertTrue(old.exists())
+
+    def test_results_are_kept_across_a_restart(self):
+        self.write(self.pi / "proj" / "s.jsonl", "s", [self.reply("a", 100)])
+        self.use_cache()
+        first = self.totals()
+
+        self.use_cache()
+        with self.count_parses() as parse:
+            self.assertEqual(self.totals(), first)
+        parse.assert_not_called()
+
+    def test_changed_code_or_pricing_discards_the_cache(self):
+        self.write(self.pi / "proj" / "s.jsonl", "s", [self.reply("a", 100)])
+        self.use_cache()
+        self.totals()
+
+        with patch.object(cost_dashboard, "_cache_fingerprint", return_value="other"):
+            self.use_cache()
+        self.assertEqual(cost_dashboard.SESSION_CACHE.entries, {})
+
+    def test_deleted_sessions_are_dropped(self):
+        path = self.write(self.pi / "proj" / "s.jsonl", "s", [self.reply("a", 100)])
+        self.write(self.pi / "proj" / "t.jsonl", "t", [self.reply("a", 100)])
+        self.use_cache()
+        self.assertEqual(self.totals()[0], 2)
+
+        path.unlink()
+        self.assertEqual(self.totals()[0], 1)
+        self.assertFalse(
+            [key for _, key in cost_dashboard.SESSION_CACHE.entries if key == str(path)]
+        )
+
+    def test_omp_forks_stay_deduplicated(self):
+        project = self.omp / "proj"
+        shared = [self.reply("a", 100), self.reply("b", 100, second=2)]
+        original = self.write(project / "1-original.jsonl", "original", shared)
+        fork = self.write(
+            project / "2-fork.jsonl", "fork", [*shared, self.reply("c", 30, second=3)]
+        )
+        self.use_cache()
+
+        with self.count_parses("analyze_jsonl_file") as parse:
+            self.assertEqual(self.totals()[1:3], (3, 230))
+            self.assertEqual(self.totals()[1:3], (3, 230))
+            self.assertEqual(parse.call_count, 2)
+
+            # A new reply in the fork leaves the original alone.
+            parse.reset_mock()
+            self.append(fork, self.reply("d", 5, second=4))
+            self.assertEqual(self.totals()[1:3], (4, 235))
+            self.assertEqual([c.args[0] for c in parse.call_args_list], [fork])
+
+            # A new reply in the original does not change what the fork repeats.
+            parse.reset_mock()
+            self.append(original, self.reply("e", 7, second=5))
+            self.assertEqual(self.totals()[1:3], (5, 242))
+            self.assertEqual([c.args[0] for c in parse.call_args_list], [original])
+        self.assertEqual(self.totals(), self.uncached_totals())
+
+        # Without the original, the fork's copies are the only ones left.
+        original.unlink()
+        with self.count_parses("analyze_jsonl_file") as parse:
+            self.assertEqual(self.totals()[1:3], (4, 235))
+            self.assertEqual([c.args[0] for c in parse.call_args_list], [fork])
+        self.assertEqual(self.totals(), self.uncached_totals())
+
+    def test_worker_processes_give_the_same_results(self):
+        self.write(self.pi / "proj" / "a.jsonl", "a", [self.reply("a", 100)])
+        self.write(self.pi / "proj" / "a" / "sub.jsonl", "sub", [self.reply("a", 10)])
+        self.write(self.pi / "other" / "b.jsonl", "b", [self.reply("a", 200)])
+        shared = [self.reply("a", 1000)]
+        self.write(self.omp / "proj" / "1-original.jsonl", "original", shared)
+        self.write(
+            self.omp / "proj" / "2-fork.jsonl",
+            "fork",
+            [*shared, self.reply("b", 3000, second=2)],
+        )
+        expected = self.uncached_totals()
+        self.assertEqual(expected[1:3], (5, 4310))
+        self.use_cache()
+
+        with (
+            patch.object(cost_dashboard, "PARALLEL_PARSE_MIN_BYTES", 0),
+            self.count_parses() as parse,
+            self.count_parses("analyze_jsonl_file") as analyze,
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            self.assertEqual(self.totals(), expected)
+        # Everything was parsed by the workers, none of it in this process.
+        parse.assert_not_called()
+        analyze.assert_not_called()
+
+    def test_a_cache_file_cannot_load_arbitrary_objects(self):
+        self.cache_file.parent.mkdir(parents=True)
+        fingerprint = cost_dashboard._cache_fingerprint()
+        self.cache_file.write_bytes(pickle.dumps((fingerprint, {"x": Path("evil")})))
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            self.use_cache()
+        self.assertEqual(cost_dashboard.SESSION_CACHE.entries, {})
+        self.assertIn("Ignoring unreadable session cache", output.getvalue())
 
 
 class OpenCodeRenderTests(unittest.TestCase):

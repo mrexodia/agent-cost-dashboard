@@ -73,6 +73,9 @@ cd pi-cost-dashboard
 
 # Custom host and port
 ./cost_dashboard.py -H 0.0.0.0 -p 3000
+
+# Re-parse every session on each page load instead of using the cache
+./cost_dashboard.py --no-cache
 ```
 
 On Windows, you can also double-click `start.bat`.
@@ -93,7 +96,13 @@ The dashboard automatically reads session data from:
 | Antigravity CLI (`agy`) | `~/.gemini/antigravity-cli/conversations` |
 | Antigravity IDE | `~/.gemini/antigravity/conversations` |
 | Antigravity | `~/.antigravity` |
-| OpenCode | `~/.local/share/opencode/opencode.db` |
+| OpenCode (1.x and 2.x) | `~/.local/share/opencode/opencode.db` |
+
+### Caching
+
+Parsing session logs is the slow part, so each file's parsed stats are kept in `~/.cache/agent-cost-dashboard/sessions.pickle` and reused until the file's size or modification time changes. The first start parses everything, on all CPU cores; after that a page load only re-reads sessions that changed, such as the ones still running.
+
+The cache is discarded automatically when `cost_dashboard.py` or `models.json` changes, since the cached stats include costs. It is safe to delete, and `--no-cache` turns it off.
 
 ## CLI Utilities
 

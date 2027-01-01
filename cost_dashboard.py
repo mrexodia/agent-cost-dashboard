@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """Serve a dynamic HTML dashboard with cost statistics for all pi-agent sessions."""
 
+import hashlib
 import json
+import multiprocessing
 import os
+import pickle
 import re
 import subprocess
 import tempfile
+import threading
 import urllib.parse
 import uuid
+from concurrent.futures import ProcessPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import html
 import http.server
 import socketserver
@@ -22,7 +27,11 @@ import sqlite3
 import sys
 from typing import TypedDict, DefaultDict
 
-from antigravity_cost import ANTIGRAVITY_MODEL_ID_MAP, decode_protobuf
+from antigravity_cost import (
+    decode_protobuf,
+    read_model_names as read_antigravity_model_names,
+    resolve_model_name as antigravity_model_name,
+)
 
 
 # Type definitions
@@ -62,14 +71,15 @@ class SessionStats(TypedDict):
     total_tokens: int
     cost_total: float
     models: DefaultDict[str, ModelStats]
-    timestamps: list[datetime]
     start: datetime | None
     end: datetime | None
     llm_time: float
     tool_time: float
     tools: DefaultDict[str, ToolStats]
-    tps_samples: list[tuple[int, float, str]]
-    cost_events: list[tuple[datetime, str, float]]
+    # Output tokens and LLM seconds of the calls that were timed.
+    tps_tokens: int
+    tps_time: float
+    daily_stats: DefaultDict[str, DailyStats]
     cwd: str
 
 
@@ -92,7 +102,9 @@ class ProjectStats(TypedDict):
     daily_stats: DefaultDict[str, DailyStats]
     first_activity: datetime | None
     last_activity: datetime | None
-    tps_samples: list[tuple[int, float, str]]
+    # Output tokens and LLM seconds of the calls that were timed.
+    tps_tokens: int
+    tps_time: float
 
 
 class GlobalStats(TypedDict):
@@ -111,7 +123,9 @@ class GlobalStats(TypedDict):
     models: DefaultDict[str, ModelStats]
     tools: DefaultDict[str, ToolStats]
     daily_stats: DefaultDict[str, DailyStats]
-    tps_samples: list[tuple[int, float, str]]
+    # Output tokens and LLM seconds of the calls that were timed.
+    tps_tokens: int
+    tps_time: float
 
 
 class Session(TypedDict):
@@ -211,7 +225,15 @@ def get_session_id_from_file(
     """
     if source_type in ("claude", "antigravity"):
         return Path(filepath).stem
+    return _cached(
+        f"session-id:{source_type}",
+        Path(filepath),
+        _file_signature(Path(filepath)),
+        lambda: _read_session_id(filepath, source_type),
+    )
 
+
+def _read_session_id(filepath: str, source_type: str) -> str | None:
     try:
         with open(filepath, "r", encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -710,23 +732,16 @@ def render_token_summary_card(global_stats: GlobalStats) -> str:
             </div>"""
 
 
-def calc_avg_tokens_per_sec(tps_samples):
-    """Calculate average tokens/second from samples.
+def calc_avg_tokens_per_sec(stats) -> float:
+    """Calculate average tokens/second over the timed calls in stats.
 
-    Each sample is (output_tokens, llm_seconds, model).
     Returns a token-time-weighted average (sum tokens / sum seconds), or 0 if
-    no valid samples — averaging per-call ratios directly would let a small,
+    nothing was timed — averaging per-call ratios directly would let a small,
     fast call skew the result as much as a large, slow one.
     """
-    if not tps_samples:
+    if stats["tps_time"] <= 0:
         return 0.0
-
-    total_tokens = sum(tokens for tokens, secs, _ in tps_samples if secs > 0)
-    total_secs = sum(secs for _, secs, _ in tps_samples if secs > 0)
-    if total_secs <= 0:
-        return 0.0
-
-    return total_tokens / total_secs
+    return stats["tps_tokens"] / stats["tps_time"]
 
 
 TOKEN_DETAIL_FIELDS = (
@@ -757,14 +772,14 @@ def create_session_stats() -> SessionStats:
         "total_tokens": 0,
         "cost_total": 0.0,
         "models": defaultdict(create_model_stats),
-        "timestamps": [],
         "start": None,
         "end": None,
         "llm_time": 0.0,
         "tool_time": 0.0,
         "tools": defaultdict(create_tool_stats),
-        "tps_samples": [],
-        "cost_events": [],
+        "tps_tokens": 0,
+        "tps_time": 0.0,
+        "daily_stats": defaultdict(create_daily_stats),
         "cwd": "",
     }
 
@@ -772,7 +787,6 @@ def create_session_stats() -> SessionStats:
 def _record_timestamp(stats: SessionStats, ts: datetime | None) -> None:
     if not ts:
         return
-    stats["timestamps"].append(ts)
     if stats["start"] is None or ts < stats["start"]:
         stats["start"] = ts
     if stats["end"] is None or ts > stats["end"]:
@@ -820,11 +834,19 @@ def record_llm_usage(
     mstats["cost"] += cost
 
     if llm_delta > 0 and output_tokens > 0:
-        stats["tps_samples"].append((output_tokens, llm_delta, model_name))
+        stats["tps_tokens"] += output_tokens
+        stats["tps_time"] += llm_delta
         mstats["llm_time"] += llm_delta
 
+    # Attribute cost to the day/model it was actually incurred on, using each
+    # LLM call's own timestamp rather than splitting the session total evenly
+    # across the session — an even split misattributes cost across a midnight
+    # boundary or across models when a session uses more than one.
     if ts:
-        stats["cost_events"].append((ts, model_name, cost))
+        day = stats["daily_stats"][ts.strftime("%Y-%m-%d")]
+        day["messages"] += 1
+        day["cost"] += cost
+        day["models"][model_name] = day["models"].get(model_name, 0.0) + cost
 
     _record_timestamp(stats, ts)
 
@@ -850,7 +872,8 @@ def create_project_stats(name: str, agent_cmd: str) -> ProjectStats:
         "daily_stats": defaultdict(create_daily_stats),
         "first_activity": None,
         "last_activity": None,
-        "tps_samples": [],
+        "tps_tokens": 0,
+        "tps_time": 0.0,
     }
 
 
@@ -885,7 +908,7 @@ def build_session_record(
         llm_time=stats["llm_time"],
         tool_time=stats["tool_time"],
         tools=dict(stats["tools"]),
-        avg_tps=calc_avg_tokens_per_sec(stats["tps_samples"]),
+        avg_tps=calc_avg_tokens_per_sec(stats),
         subagent_sessions=subagent_sessions or [],
     )
 
@@ -909,6 +932,19 @@ def merge_tool_stats(
         target_stats["errors"] += source_stats["errors"]
 
 
+def merge_daily_stats(
+    target: DefaultDict[str, DailyStats], source: DefaultDict[str, DailyStats]
+) -> None:
+    for day, source_stats in source.items():
+        target_stats = target[day]
+        target_stats["messages"] += source_stats["messages"]
+        target_stats["cost"] += source_stats["cost"]
+        for model, cost in source_stats["models"].items():
+            target_stats["models"][model] = (
+                target_stats["models"].get(model, 0.0) + cost
+            )
+
+
 def accumulate_session_into_project(
     project_stats: ProjectStats, stats: SessionStats
 ) -> None:
@@ -923,23 +959,12 @@ def accumulate_session_into_project(
     project_stats["total_cost"] += stats["cost_total"]
     project_stats["total_llm_time"] += stats["llm_time"]
     project_stats["total_tool_time"] += stats["tool_time"]
-    project_stats["tps_samples"].extend(stats["tps_samples"])
+    project_stats["tps_tokens"] += stats["tps_tokens"]
+    project_stats["tps_time"] += stats["tps_time"]
 
     merge_model_stats(project_stats["models"], stats["models"])
     merge_tool_stats(project_stats["tools"], stats["tools"])
-
-    # Attribute cost to the day/model it was actually incurred on, using each
-    # LLM call's own (timestamp, model, cost) rather than splitting the
-    # session total evenly across every timestamp — an even split misattributes
-    # cost across a midnight boundary or across models when a session uses
-    # more than one.
-    for ts, mdl, cost in stats["cost_events"]:
-        day_key = ts.strftime("%Y-%m-%d")
-        project_stats["daily_stats"][day_key]["messages"] += 1
-        project_stats["daily_stats"][day_key]["cost"] += cost
-        project_stats["daily_stats"][day_key]["models"][mdl] = (
-            project_stats["daily_stats"][day_key]["models"].get(mdl, 0.0) + cost
-        )
+    merge_daily_stats(project_stats["daily_stats"], stats["daily_stats"])
 
     if stats["start"]:
         if (
@@ -957,7 +982,7 @@ def accumulate_session_into_project(
 
 def get_project_path_from_jsonl(project_dir, source_type: str = "standard"):
     """Get the actual project path from the first session file's cwd field."""
-    jsonl_files = sorted(project_dir.glob("*.jsonl"))
+    jsonl_files = _list_sessions_dir(project_dir)[0]
     for filepath in jsonl_files:
         try:
             with open(filepath, "r", encoding="utf-8", errors="replace") as f:
@@ -1020,7 +1045,7 @@ def analyze_jsonl_file(
                         # Copied workers keep their session ID. A /tan clone
                         # inherits the main transcript and shares its call IDs.
                         if subagent and data.get("forkTrigger") != "tan":
-                            worker_id = data.get("id") or filepath
+                            worker_id = data.get("id") or str(filepath)
                         continue
                     if data.get("type") != "message" or "message" not in data:
                         continue
@@ -1639,8 +1664,9 @@ def analyze_gemini_jsonl_file(filepath: Path) -> SessionStats:
 #   metadata.f4  tool call descriptor (f2 = tool name) on tool steps
 #   metadata.f9  token usage on LLM steps (field map below)
 #
-# The workspace directory lives in a step_payload submessage too, but which one
-# depends on the front-end; see _read_antigravity_cwd below.
+# The workspace directory is in the conversation's trajectory_metadata_blob
+# record, or for older databases in a step_payload submessage; see
+# _read_antigravity_cwd below.
 #
 # The usage message (metadata.f9) uses these field numbers:
 #   1 = model id, 2 = uncached input, 3 = total output, 5 = cache read,
@@ -1702,6 +1728,7 @@ def get_antigravity_cost(
     input_tokens: int,
     output_tokens: int,
     cache_read_tokens: int,
+    api_name: str = "",
 ) -> float:
     """Price an Antigravity model label such as 'Gemini 3.1 Pro (High)'.
 
@@ -1710,38 +1737,99 @@ def get_antigravity_cost(
     'google/gemini-3.1-pro') will not match one. Strip the tier suffix and
     hyphenate what is left so MANUAL_PRICING can price every tier of a model
     from a single entry.
+
+    Newer display names carry no version ("Gemini Neon (High)"), so that alone
+    finds nothing. The API name the conversation recorded ("gemini-4-neon") is
+    tried next. Failing that — some conversations record a variant such as
+    "gemini-4-neon-c", or no name — the family's "-latest" entry is used, which
+    is the least exact: it follows whatever version is current.
     """
     base = re.sub(r"\s*\([^)]*\)\s*", " ", model_label).strip().lower()
     base = base.replace(" ", "-").replace("_", "-")
-    return get_manual_cost(base, input_tokens, output_tokens, cache_read_tokens, 0)
+    for name in (base, api_name, f"{base}-latest"):
+        if name and (
+            cost := get_manual_cost(
+                name, input_tokens, output_tokens, cache_read_tokens, 0
+            )
+        ):
+            return cost
+    return 0.0
+
+
+def _antigravity_local_path(value: str) -> str:
+    """Normalize a workspace string to a local path, or "" if it is not one.
+
+    A workspace is stored as a bare absolute path or as a file:// URI such as
+    "file:///C:/code/project". The slots it is read from can also hold tool
+    arguments and file contents, so anything that is not a single-line absolute
+    path is rejected: a source comment ("// ...", "/** ...") starts with a
+    slash too, and must not become a project name.
+    """
+    if value.startswith("file://"):
+        value = urllib.parse.unquote(urllib.parse.urlsplit(value).path)
+        if re.match(r"/[A-Za-z]:", value):
+            value = value[1:]  # "/C:/code" -> "C:/code"
+    if re.fullmatch(r"[A-Za-z]:[\\/].*", value):
+        # Match the spelling other agents report, so "c:/code" and "C:\code"
+        # are one project.
+        return value[0].upper() + value[1:].replace("/", "\\")
+    if re.fullmatch(r"/[^/*\s].*", value):
+        return value
+    return ""
+
+
+def _read_antigravity_workspace(conn: sqlite3.Connection) -> str:
+    """The workspace from a conversation's own metadata record, or "".
+
+    trajectory_metadata_blob holds one record per conversation, with the
+    workspace URI in f7 and again in f1.f1.
+    """
+    try:
+        rows = conn.execute("SELECT data FROM trajectory_metadata_blob").fetchall()
+    except sqlite3.Error:
+        return ""  # databases from older versions have no such table
+    for (blob,) in rows:
+        if not blob:
+            continue
+        for value in (
+            _antigravity_string(blob, 7),
+            _antigravity_string(_antigravity_field(blob, 1) or b"", 1),
+        ):
+            if workspace := _antigravity_local_path(value):
+                return workspace
+    return ""
 
 
 def _read_antigravity_cwd(filepath: Path) -> str:
     """Read a conversation's workspace directory out of its database.
 
-    Antigravity records the workspace in a step_payload submessage, and which
-    submessage depends on the front-end and version: the `agy` CLI writes it to
-    f28.f2, the IDE to f140.f1.f2, and both to f19.f12.f1.f42.f11.f1. Those
-    slots also carry unrelated short strings and per-file paths, so candidates
-    must look like an absolute path, and a directory that still exists on disk
-    is preferred over a file that happens to be mentioned more often.
+    Current versions record it in the conversation's metadata record, which is
+    used when present. Older ones only have it in a step_payload submessage,
+    and which submessage depends on the front-end and version: the `agy` CLI
+    writes it to f28.f2, the IDE to f140.f1.f2, and both to
+    f19.f12.f1.f42.f11.f1. Those slots also carry unrelated strings and
+    per-file paths, so candidates must look like an absolute path, and a
+    directory that still exists on disk is preferred over a file that happens
+    to be mentioned more often.
 
     Collection reads each database's workspace once to bucket it by project and
     again while analyzing it, so the result is memoized against the file's
-    size and mtime to keep that second lookup free.
+    signature to keep that second lookup free.
     """
-    try:
-        file_stat = filepath.stat()
-    except OSError:
+    signature = _file_signature(filepath)
+    if signature is None:
         return ""
-    return _read_antigravity_cwd_cached(
-        str(filepath), file_stat.st_mtime_ns, file_stat.st_size
+    return _cached(
+        "antigravity-cwd",
+        filepath,
+        signature,
+        lambda: _read_antigravity_cwd_cached(str(filepath), signature),
     )
 
 
 @lru_cache(maxsize=8192)
-def _read_antigravity_cwd_cached(filepath: str, _mtime_ns: int, _size: int) -> str:
-    """Uncached worker for _read_antigravity_cwd; the extra arguments key the cache."""
+def _read_antigravity_cwd_cached(filepath: str, _signature: tuple) -> str:
+    """Uncached worker for _read_antigravity_cwd; the extra argument keys the cache."""
     path = Path(filepath)
     field_paths = ((28, 2), (140, 1, 2), (19, 12, 1, 42, 11, 1))
     counts: DefaultDict[str, int] = defaultdict(int)
@@ -1749,6 +1837,8 @@ def _read_antigravity_cwd_cached(filepath: str, _mtime_ns: int, _size: int) -> s
     try:
         conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         try:
+            if workspace := _read_antigravity_workspace(conn):
+                return workspace
             payloads = conn.execute(
                 "SELECT step_payload FROM steps WHERE step_payload IS NOT NULL"
             )
@@ -1765,8 +1855,8 @@ def _read_antigravity_cwd_cached(filepath: str, _mtime_ns: int, _size: int) -> s
                         value = raw.decode("utf-8")
                     except UnicodeDecodeError:
                         continue
-                    if value.startswith("/"):
-                        counts[value] += 1
+                    if candidate := _antigravity_local_path(value):
+                        counts[candidate] += 1
         finally:
             conn.close()
     except sqlite3.Error:
@@ -1792,6 +1882,7 @@ def analyze_antigravity_db_file(filepath: Path) -> SessionStats:
             rows = conn.execute(
                 "SELECT step_type, status, metadata FROM steps ORDER BY idx"
             ).fetchall()
+            recorded_models = read_antigravity_model_names(conn)
         finally:
             conn.close()
     except sqlite3.Error as e:
@@ -1817,8 +1908,9 @@ def analyze_antigravity_db_file(filepath: Path) -> SessionStats:
             usage = _antigravity_varints(usage_blob)
 
             model_id = usage.get(1, 0)
-            model = ANTIGRAVITY_MODEL_ID_MAP.get(
-                model_id, f"Antigravity Model {model_id}"
+            model = (
+                antigravity_model_name(model_id, recorded_models)
+                or f"Antigravity Model {model_id}"
             )
 
             input_tok = max(0, usage.get(2, 0))
@@ -1829,7 +1921,13 @@ def analyze_antigravity_db_file(filepath: Path) -> SessionStats:
             cache_read_tok = max(0, usage.get(5, 0))
             reasoning_tok = max(0, usage.get(9, 0))
 
-            cost = get_antigravity_cost(model, input_tok, output_tok, cache_read_tok)
+            cost = get_antigravity_cost(
+                model,
+                input_tok,
+                output_tok,
+                cache_read_tok,
+                api_name=recorded_models.get(model_id, ("", ""))[1],
+            )
 
             visible_tok = output_tok - reasoning_tok
             llm_delta = step_duration if 0 < step_duration < 600 else 0.0
@@ -1874,6 +1972,15 @@ def analyze_antigravity_db_file(filepath: Path) -> SessionStats:
 #   part.data     tool calls, with the tool name and state.time start/end
 # All timestamps are epoch milliseconds.
 #
+# OpenCode 2 renamed the tables to session_v2, session_message and
+# session_part, and moved a few things around in the payloads:
+#   - a message's kind is the `type` column rather than a `role` in the data;
+#     besides "assistant" there is "compaction", a separate billed model call
+#   - the model is data.model.id rather than data.modelID
+#   - a tool part names its tool in `name` rather than `tool`, and times it in
+#     time.ran/time.completed rather than state.time.start/end
+# Both layouts are read.
+#
 # As with Antigravity, the token buckets are disjoint and additive: the reported
 # total is input + output + cache.read + cache.write + reasoning, so cache reads
 # and reasoning must not be subtracted from input or output the way the Codex
@@ -1901,11 +2008,24 @@ def _opencode_tool_name(part: dict) -> str:
     error. Counting those under a tool literally called "invalid" would hide
     them from the tool they actually failed on, so prefer the real name.
     """
-    name = part.get("tool")
+    name = part.get("tool") or part.get("name")
     if name and name != "invalid":
         return name
     original = ((part.get("state") or {}).get("input") or {}).get("tool")
     return original or name or "unknown"
+
+
+def opencode_tables(conn: sqlite3.Connection) -> tuple[str, str, str]:
+    """Names of the session, message and part tables in an OpenCode database."""
+    tables = {
+        name
+        for (name,) in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table'"
+        )
+    }
+    if "session_v2" in tables:
+        return "session_v2", "session_message", "session_part"
+    return "session", "message", "part"
 
 
 def analyze_opencode_session(
@@ -1976,9 +2096,9 @@ def analyze_opencode_session(
         tool_name = _opencode_tool_name(part)
 
         tool_delta = 0.0
-        times = state.get("time") or {}
-        start = opencode_timestamp(times.get("start"))
-        end = opencode_timestamp(times.get("end"))
+        times = state.get("time") or part.get("time") or {}
+        start = opencode_timestamp(times.get("start") or times.get("ran"))
+        end = opencode_timestamp(times.get("end") or times.get("completed"))
         if start and end:
             tool_delta = (end - start).total_seconds()
 
@@ -2011,23 +2131,30 @@ def analyze_opencode_db(db_path: Path, agent_cmd: str) -> list[ProjectStats]:
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
+            session_table, message_table, part_table = opencode_tables(conn)
             sessions = conn.execute(
-                "SELECT id, directory, time_created, time_updated FROM session"
+                f"SELECT id, directory, time_created, time_updated FROM {session_table}"
             ).fetchall()
             # Pull every message and tool part in two passes rather than
             # querying per session: the table is large and json_extract() over
             # every part row costs far more than filtering in Python. The
             # owning session comes from the session_id column, not the payload.
             messages_by_session: DefaultDict[str, list[dict]] = defaultdict(list)
-            for session_id, data in conn.execute(
-                "SELECT session_id, data FROM message"
+            kind_column = "type" if message_table == "session_message" else "NULL"
+            for session_id, kind, data in conn.execute(
+                f"SELECT session_id, {kind_column}, data FROM {message_table}"
             ):
                 message = _load_json_object(data)
-                if message and message.get("role") == "assistant":
+                if message and (kind or message.get("role")) in (
+                    "assistant",
+                    "compaction",
+                ):
                     messages_by_session[session_id].append(message)
 
             tools_by_session: DefaultDict[str, list[dict]] = defaultdict(list)
-            for session_id, data in conn.execute("SELECT session_id, data FROM part"):
+            for session_id, data in conn.execute(
+                f"SELECT session_id, data FROM {part_table}"
+            ):
                 part = _load_json_object(data)
                 if part and part.get("type") == "tool":
                     tools_by_session[session_id].append(part)
@@ -2085,7 +2212,396 @@ def _load_json_object(data) -> dict | None:
     return parsed if isinstance(parsed, dict) else None
 
 
+# ── Parsed-session cache ─────────────────────────────────────────────────────
+# Parsing dominates a page load: every request used to re-read gigabytes of
+# session logs that had not changed since the previous one. Parsed results are
+# now remembered per file and reused for as long as the file's size and
+# modification time stay the same — within a run, and across restarts through
+# a file in SESSION_CACHE_DIR. Files that are not cached yet are parsed on all
+# CPU cores at once.
+SESSION_CACHE_DIR = Path.home() / ".cache" / "agent-cost-dashboard"
+SESSION_CACHE_FORMAT = 1
+# Below this much unparsed data, starting worker processes costs more than the
+# parsing they would share out.
+PARALLEL_PARSE_MIN_BYTES = 256 * 1024 * 1024
+
+# The only names a cache file may refer to. Anything else in it is rejected
+# rather than imported, so a tampered file cannot make the dashboard run code.
+_CACHE_PICKLE_GLOBALS = {
+    "datetime": datetime,
+    "timedelta": timedelta,
+    "timezone": timezone,
+    "defaultdict": defaultdict,
+    "create_model_stats": create_model_stats,
+    "create_tool_stats": create_tool_stats,
+    "create_daily_stats": create_daily_stats,
+}
+
+
+class _CacheUnpickler(pickle.Unpickler):
+    def find_class(self, module, name):
+        try:
+            return _CACHE_PICKLE_GLOBALS[name]
+        except KeyError:
+            raise pickle.UnpicklingError(f"unexpected {module}.{name}") from None
+
+
+def _cache_fingerprint() -> str:
+    """Hash everything besides the session file that a cached result depends on.
+
+    Parsed stats have costs baked in, so a pricing refresh or any change to the
+    parsers has to discard them.
+    """
+    digest = hashlib.sha256(f"format {SESSION_CACHE_FORMAT}".encode())
+    code_dir = Path(__file__).parent
+    for source in (
+        Path(__file__),
+        code_dir / "antigravity_cost.py",
+        OPENROUTER_MODELS_FILE,
+    ):
+        try:
+            digest.update(source.read_bytes())
+        except OSError:
+            digest.update(b"\0missing")
+    return digest.hexdigest()
+
+
+class SessionCache:
+    """Parsed results keyed by (kind, path), each valid for one file signature."""
+
+    def __init__(self, path: Path | None = None) -> None:
+        self.path = path
+        self.fingerprint = _cache_fingerprint()
+        self.entries: dict[tuple[str, str], tuple[tuple, object]] = {}
+        self.used: set[tuple[str, str]] = set()
+        self.dirty = False
+        # Directory listings and file signatures, remembered for the length of
+        # one collection pass so that each file is looked at once per pass.
+        self.memo: dict | None = None
+        if path is not None:
+            self._load()
+
+    def _load(self) -> None:
+        try:
+            with open(self.path, "rb") as f:
+                fingerprint, entries = _CacheUnpickler(f).load()
+        except FileNotFoundError:
+            return
+        except Exception as e:
+            print(f"Ignoring unreadable session cache {self.path}: {e}")
+            return
+        if fingerprint == self.fingerprint and isinstance(entries, dict):
+            self.entries = entries
+
+    def has(self, kind: str, key: str, signature: tuple) -> bool:
+        self.used.add((kind, key))
+        entry = self.entries.get((kind, key))
+        return entry is not None and entry[0] == signature
+
+    def store(self, kind: str, key: str, signature: tuple, value) -> None:
+        self.used.add((kind, key))
+        self.entries[(kind, key)] = (signature, value)
+        self.dirty = True
+
+    def get(self, kind: str, key: str, signature: tuple):
+        """The cached value, or None if there is none for this signature."""
+        if self.has(kind, key, signature):
+            return self.entries[(kind, key)][1]
+        return None
+
+    def cached(self, kind: str, key: str, signature: tuple, compute):
+        if not self.has(kind, key, signature):
+            self.store(kind, key, signature, compute())
+        return self.entries[(kind, key)][1]
+
+    def begin_pass(self) -> None:
+        self.memo = {}
+
+    def finish_pass(self, complete: bool = True) -> None:
+        """Save anything new and, after a complete pass, forget files that are gone."""
+        self.memo = None
+        stale = self.entries.keys() - self.used if complete else ()
+        for ident in stale:
+            del self.entries[ident]
+        self.used = set()
+        if (self.dirty or stale) and self.path is not None:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                partial = self.path.with_name(self.path.name + ".tmp")
+                with open(partial, "wb") as f:
+                    pickle.dump(
+                        (self.fingerprint, self.entries),
+                        f,
+                        protocol=pickle.HIGHEST_PROTOCOL,
+                    )
+                os.replace(partial, self.path)
+            except Exception as e:
+                print(f"Could not save session cache {self.path}: {e}")
+        self.dirty = False
+
+
+# Off unless main() turns it on, so importing this module parses files afresh.
+SESSION_CACHE: SessionCache | None = None
+_COLLECT_LOCK = threading.Lock()
+
+
+def _pass_memo(func):
+    """Remember func(path) until the current collection pass ends."""
+
+    def remembered(path: Path):
+        memo = SESSION_CACHE.memo if SESSION_CACHE is not None else None
+        if memo is None:
+            return func(path)
+        key = (func, str(path))
+        if key not in memo:
+            memo[key] = func(path)
+        return memo[key]
+
+    return remembered
+
+
+@_pass_memo
+def _file_signature(filepath: Path) -> tuple | None:
+    """Size and modification time of a session file, or None if it is gone.
+
+    SQLite sessions keep their latest writes in a "-wal" file beside the
+    database, which can change while the database itself does not.
+    """
+    try:
+        file_stat = os.stat(filepath)
+    except OSError:
+        return None
+    signature = (file_stat.st_size, file_stat.st_mtime_ns)
+    if filepath.suffix == ".db":
+        try:
+            wal_stat = os.stat(f"{filepath}-wal")
+        except OSError:
+            return signature
+        signature += (wal_stat.st_size, wal_stat.st_mtime_ns)
+    return signature
+
+
+def _cached(kind: str, filepath: Path, signature: tuple | None, compute):
+    """Return compute()'s result, reusing the cached one for an unchanged file.
+
+    The signature must be taken before the file is read: if the file grows
+    while it is being parsed, the result is then filed under the older
+    signature and parsed again next time, rather than trusted.
+    """
+    cache = SESSION_CACHE
+    if cache is None or signature is None:
+        return compute()
+    return cache.cached(kind, str(filepath), signature, compute)
+
+
+@_pass_memo
+def _project_dirs(sessions_dir: Path) -> list[Path]:
+    """The per-project directories directly inside an agent's sessions directory."""
+    with os.scandir(sessions_dir) as entries:
+        return [
+            sessions_dir / entry.name
+            for entry in entries
+            if entry.is_dir() and not entry.name.startswith(".")
+        ]
+
+
+@_pass_memo
+def _list_sessions_dir(directory: Path) -> tuple[list[Path], frozenset[str]]:
+    """A directory's own *.jsonl files, sorted, and its subdirectories' names."""
+    files, subdirs = [], set()
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                name = os.path.normcase(entry.name)
+                if name.endswith(".jsonl"):
+                    files.append(directory / entry.name)
+                elif entry.is_dir():
+                    subdirs.add(name)
+    except OSError:
+        pass
+    return sorted(files), frozenset(subdirs)
+
+
+@_pass_memo
+def _subagent_files(filepath: Path) -> list[Path]:
+    """Session files of the subagents a session spawned.
+
+    They live in a directory named after the session: "session.jsonl" ->
+    "session/".
+    """
+    if os.path.normcase(filepath.stem) not in _list_sessions_dir(filepath.parent)[1]:
+        return []
+    return sorted((filepath.parent / filepath.stem).rglob("*.jsonl"))
+
+
+@_pass_memo
+def _omp_session_files(project_dir: Path) -> list[Path]:
+    """Every Oh My Pi session file of a project, in the order they are parsed."""
+    files = []
+    for filepath in _list_sessions_dir(project_dir)[0]:
+        files.append(filepath)
+        files.extend(_subagent_files(filepath))
+    return files
+
+
+class _CallLog:
+    """Stands in for analyze_jsonl_file's seen_calls to note a file's replies."""
+
+    def __init__(self, seen: set) -> None:
+        self.seen = seen
+        self.calls = set()
+
+    def __contains__(self, call) -> bool:
+        if call in self.calls:
+            return True
+        self.calls.add(call)
+        return call in self.seen
+
+    def add(self, call) -> None:
+        pass  # __contains__ has already noted it
+
+
+def _analyze_omp_project(
+    project_dir: Path, cache: SessionCache | None
+) -> list[tuple[str, tuple | None, tuple]]:
+    """Analyze a project's Oh My Pi sessions, counting replies shared by forks once.
+
+    OMP filenames normally start with the creation time, so the original
+    precedes its copies. Forks can also copy the subagent directory. A reply is
+    counted in the first file that holds it and skipped in the later ones.
+
+    That makes a file's stats depend on the files before it, but only through
+    which of its own replies they already hold. So the cache keeps, with each
+    file's stats, the replies it contains and the ones that were skipped, and
+    the stats are reused as long as the same ones would be skipped again.
+
+    Returns (path, signature, (replies, skipped, stats)) for each file.
+    """
+    seen = set()
+    results = []
+    for filepath in _omp_session_files(project_dir):
+        key = str(filepath)
+        signature = _file_signature(filepath)
+        entry = None
+        if cache is not None and signature is not None:
+            entry = cache.get("omp", key, signature)
+        if entry is None or entry[1] != entry[0] & seen:
+            log = _CallLog(seen)
+            stats = analyze_jsonl_file(
+                filepath, log, subagent=filepath.parent != project_dir
+            )
+            calls = frozenset(log.calls)
+            entry = (calls, calls & seen, stats)
+            if cache is not None and signature is not None:
+                cache.store("omp", key, signature, entry)
+        seen |= entry[0]
+        results.append((key, signature, entry))
+    return results
+
+
+def _pending_parse_jobs(cache: SessionCache) -> list[tuple]:
+    """List the session files whose stats are not in the cache yet.
+
+    This follows the same walk as collect_all_stats. It only has to agree with
+    it for speed, not correctness: anything missed here is parsed in-process
+    when the real walk reaches it.
+
+    Each job is (bytes, kind, path); for Oh My Pi the path is a whole project,
+    because its files have to be parsed in order.
+    """
+    jobs = []
+
+    def pending(kind: str, filepath: Path) -> int:
+        signature = _file_signature(filepath)
+        if signature is None or cache.has(kind, str(filepath), signature):
+            return 0
+        return signature[0]
+
+    def add_files(kind: str, files) -> None:
+        for filepath in files:
+            if size := pending(kind, filepath):
+                jobs.append((size, kind, str(filepath)))
+
+    for sessions_dir, agent_cmd, source_type in SESSIONS_DIRS:
+        if not sessions_dir.exists():
+            continue
+        if source_type == "codex":
+            add_files("codex", sessions_dir.rglob("*.jsonl"))
+        elif source_type == "antigravity":
+            add_files("antigravity", (sessions_dir / "conversations").glob("*.db"))
+        elif source_type == "opencode":
+            continue
+        else:
+            for project_dir in _project_dirs(sessions_dir):
+                if source_type == "gemini":
+                    project_dir = project_dir / "chats"
+                if agent_cmd == "omp":
+                    files = _omp_session_files(project_dir)
+                    if size := sum(pending("omp", filepath) for filepath in files):
+                        jobs.append((size, "omp", str(project_dir)))
+                else:
+                    for filepath in _list_sessions_dir(project_dir)[0]:
+                        add_files(source_type, [filepath, *_subagent_files(filepath)])
+    return jobs
+
+
+def _run_parse_job(job: tuple) -> list[tuple]:
+    """Parse one pending job in a worker process; returns cache entries."""
+    _, kind, key = job
+    filepath = Path(key)
+    if kind == "omp":
+        return [
+            ("omp", path, signature, entry)
+            for path, signature, entry in _analyze_omp_project(filepath, None)
+            if signature is not None
+        ]
+    signature = _file_signature(filepath)
+    if signature is None:
+        return []
+    stats = parse_session_file(filepath, kind)
+    entries = [(kind, key, signature, stats)]
+    if kind == "antigravity":
+        entries.append(("antigravity-cwd", key, signature, stats["cwd"]))
+    return entries
+
+
+def warm_session_cache(cache: SessionCache) -> None:
+    """Parse whatever the cache is missing, using every CPU core."""
+    jobs = _pending_parse_jobs(cache)
+    size = sum(job[0] for job in jobs)
+    workers = min(len(jobs), os.cpu_count() or 1, 32)
+    if workers < 2 or size < PARALLEL_PARSE_MIN_BYTES:
+        return
+
+    print(
+        f"Parsing {size / 1_000_000:.0f} MB of new or changed sessions "
+        f"on {workers} processes..."
+    )
+    # Largest first, so the last jobs to finish are small ones.
+    jobs.sort(key=lambda job: -job[0])
+    try:
+        # "spawn" everywhere: forking a process that has threads is unsafe.
+        with ProcessPoolExecutor(
+            max_workers=workers, mp_context=multiprocessing.get_context("spawn")
+        ) as pool:
+            for entries in pool.map(_run_parse_job, jobs):
+                for kind, key, signature, value in entries:
+                    cache.store(kind, key, signature, value)
+    except Exception as e:
+        print(f"Parallel parsing failed ({e}); continuing on one process.")
+
+
 def analyze_session_file(filepath: Path, source_type: str) -> SessionStats:
+    """Return a session file's stats, parsing it only if it changed."""
+    return _cached(
+        source_type,
+        filepath,
+        _file_signature(filepath),
+        lambda: parse_session_file(filepath, source_type),
+    )
+
+
+def parse_session_file(filepath: Path, source_type: str) -> SessionStats:
     """Dispatch to the correct parser based on source type."""
     if source_type == "claude":
         return analyze_claude_jsonl_file(filepath)
@@ -2117,22 +2633,24 @@ def analyze_project(
     )
 
     # Only get top-level JSONL files (not in subdirectories)
-    jsonl_files = list(project_dir.glob("*.jsonl"))
+    jsonl_files = _list_sessions_dir(project_dir)[0]
     if not jsonl_files:
         return None
 
-    # OMP filenames normally start with the creation time, so the original
-    # precedes its copies. Forks can also copy the subagent directory.
-    seen_calls = set()
+    omp_stats = None
+    if agent_cmd == "omp":
+        omp_stats = {
+            key: entry[2]
+            for key, _, entry in _analyze_omp_project(project_dir, SESSION_CACHE)
+        }
 
     def analyze(filepath: Path) -> SessionStats:
-        if agent_cmd == "omp":
-            return analyze_jsonl_file(
-                filepath, seen_calls, subagent=filepath.parent != project_dir
-            )
+        if omp_stats is not None:
+            # A file created since the project was listed waits for the next load.
+            return omp_stats.get(str(filepath)) or create_session_stats()
         return analyze_session_file(filepath, source_type)
 
-    for filepath in sorted(jsonl_files):
+    for filepath in jsonl_files:
         stats = analyze(filepath)
         # A fork with no new replies can still have billable subagents.
         if stats["messages"] == 0 and not (
@@ -2146,43 +2664,36 @@ def analyze_project(
             else 0
         )
 
-        # Look for subagent sessions in a matching subdirectory
-        # e.g., "session.jsonl" -> "session/" directory
-        session_name = filepath.stem  # filename without .jsonl extension
-        subagent_dir = filepath.parent / session_name
-
         subagent_sessions = []
-        if subagent_dir.exists() and subagent_dir.is_dir():
-            # Find all JSONL files in the subagent directory
-            for sub_jsonl in sorted(subagent_dir.rglob("*.jsonl")):
-                sub_stats = analyze(sub_jsonl)
-                if sub_stats["messages"] > 0:
-                    sub_duration = (
-                        (sub_stats["end"] - sub_stats["start"]).total_seconds()
-                        if sub_stats["start"] and sub_stats["end"]
-                        else 0
-                    )
-                    try:
-                        sub_relative = sub_jsonl.relative_to(project_dir)
-                    except ValueError:
-                        sub_relative = sub_jsonl
+        for sub_jsonl in _subagent_files(filepath):
+            sub_stats = analyze(sub_jsonl)
+            if sub_stats["messages"] > 0:
+                sub_duration = (
+                    (sub_stats["end"] - sub_stats["start"]).total_seconds()
+                    if sub_stats["start"] and sub_stats["end"]
+                    else 0
+                )
+                try:
+                    sub_relative = sub_jsonl.relative_to(project_dir)
+                except ValueError:
+                    sub_relative = sub_jsonl
 
-                    # Get UID from file or generate random one
-                    sub_uid = get_session_id_from_file(
-                        str(sub_jsonl), source_type
-                    ) or str(uuid.uuid4())
+                # Get UID from file or generate random one
+                sub_uid = get_session_id_from_file(str(sub_jsonl), source_type) or str(
+                    uuid.uuid4()
+                )
 
-                    sub_session = build_session_record(
-                        sub_jsonl,
-                        sub_uid,
-                        str(sub_relative),
-                        sub_stats,
-                        agent_cmd,
-                        sub_duration,
-                    )
-                    SESSION_REGISTRY[sub_uid] = sub_session
-                    subagent_sessions.append(sub_session)
-                    accumulate_session_into_project(project_stats, sub_stats)
+                sub_session = build_session_record(
+                    sub_jsonl,
+                    sub_uid,
+                    str(sub_relative),
+                    sub_stats,
+                    agent_cmd,
+                    sub_duration,
+                )
+                SESSION_REGISTRY[sub_uid] = sub_session
+                subagent_sessions.append(sub_session)
+                accumulate_session_into_project(project_stats, sub_stats)
 
         if not stats["messages"] and not subagent_sessions:
             continue
@@ -2377,7 +2888,7 @@ def _build_codex_project_stats(
     project_stats = create_project_stats(project_cwd, agent_cmd)
 
     for filepath in sorted(files):
-        stats = analyze_codex_jsonl_file(filepath)
+        stats = analyze_session_file(filepath, "codex")
         if stats["messages"] == 0:
             continue
 
@@ -2413,7 +2924,7 @@ def _build_antigravity_project_stats(
     project_stats = create_project_stats(project_cwd, agent_cmd)
 
     for filepath in sorted(files):
-        stats = analyze_antigravity_db_file(filepath)
+        stats = analyze_session_file(filepath, "antigravity")
         if stats["messages"] == 0:
             continue
 
@@ -2460,22 +2971,34 @@ def _accumulate_global_stats(
     global_stats["total_projects"] += 1
     global_stats["total_llm_time"] += project_stats["total_llm_time"]
     global_stats["total_tool_time"] += project_stats["total_tool_time"]
-    global_stats["tps_samples"].extend(project_stats["tps_samples"])
+    global_stats["tps_tokens"] += project_stats["tps_tokens"]
+    global_stats["tps_time"] += project_stats["tps_time"]
 
     merge_model_stats(global_stats["models"], project_stats["models"])
     merge_tool_stats(global_stats["tools"], project_stats["tools"])
-
-    for day, dstats in project_stats["daily_stats"].items():
-        global_stats["daily_stats"][day]["messages"] += dstats["messages"]
-        global_stats["daily_stats"][day]["cost"] += dstats["cost"]
-        for mdl, mcost in dstats.get("models", {}).items():
-            global_stats["daily_stats"][day]["models"][mdl] = (
-                global_stats["daily_stats"][day]["models"].get(mdl, 0.0) + mcost
-            )
+    merge_daily_stats(global_stats["daily_stats"], project_stats["daily_stats"])
 
 
 def collect_all_stats() -> tuple[list[ProjectStats], GlobalStats]:
     """Collect statistics from all projects."""
+    # One pass at a time: a second page load waits for the first and then finds
+    # everything cached, instead of parsing the same files alongside it.
+    with _COLLECT_LOCK:
+        cache = SESSION_CACHE
+        if cache is None:
+            return _collect_all_stats()
+        cache.begin_pass()
+        complete = False
+        try:
+            warm_session_cache(cache)
+            result = _collect_all_stats()
+            complete = True
+            return result
+        finally:
+            cache.finish_pass(complete)
+
+
+def _collect_all_stats() -> tuple[list[ProjectStats], GlobalStats]:
     # Clear the session registry to avoid stale entries on reload
     clear_session_registry()
 
@@ -2496,7 +3019,8 @@ def collect_all_stats() -> tuple[list[ProjectStats], GlobalStats]:
         "models": defaultdict(create_model_stats),
         "tools": defaultdict(create_tool_stats),
         "daily_stats": defaultdict(create_daily_stats),
-        "tps_samples": [],
+        "tps_tokens": 0,
+        "tps_time": 0.0,
     }
 
     for sessions_dir, agent_cmd, source_type in SESSIONS_DIRS:
@@ -2555,10 +3079,7 @@ def collect_all_stats() -> tuple[list[ProjectStats], GlobalStats]:
             continue
 
         # Standard, Claude, Gemini: iterate per-project subdirectories
-        for project_dir in sessions_dir.iterdir():
-            if not project_dir.is_dir() or project_dir.name.startswith("."):
-                continue
-
+        for project_dir in _project_dirs(sessions_dir):
             project_stats = analyze_project(project_dir, agent_cmd, source_type)
 
             if project_stats:
@@ -2702,7 +3223,7 @@ def generate_html():
                 }
             )
 
-        project_avg_tps = calc_avg_tokens_per_sec(p["tps_samples"])
+        project_avg_tps = calc_avg_tokens_per_sec(p)
         projects_json.append(
             {
                 "name": p["name"],
@@ -2852,7 +3373,7 @@ def generate_html():
             </div>
             <div class="stat-card">
                 <div class="label">Avg Tokens/s</div>
-                <div class="value" style="color: var(--accent-blue)">{calc_avg_tokens_per_sec(global_stats["tps_samples"]):.1f}</div>
+                <div class="value" style="color: var(--accent-blue)">{calc_avg_tokens_per_sec(global_stats):.1f}</div>
             </div>
         </div>
 
@@ -3037,6 +3558,12 @@ def main():
     parser.add_argument(
         "-p", "--port", type=int, default=8753, help="Port to serve on (default: 8753)"
     )
+    parser.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Re-parse every session file on each page load instead of reusing "
+        f"results cached in {SESSION_CACHE_DIR}",
+    )
     args = parser.parse_args()
 
     # Check if any sessions directory exists
@@ -3060,6 +3587,12 @@ def main():
     for sessions_dir, agent_cmd, source_type in SESSIONS_DIRS:
         exists = "✓" if sessions_dir.exists() else "✗"
         print(f"     {exists} {sessions_dir} ({agent_cmd})")
+    if not args.no_cache:
+        global SESSION_CACHE
+        SESSION_CACHE = SessionCache(SESSION_CACHE_DIR / "sessions.pickle")
+        print(f"   Parsed sessions are cached in {SESSION_CACHE_DIR}")
+        # Start parsing now rather than when the first page is requested.
+        threading.Thread(target=collect_all_stats, daemon=True).start()
     print("\n   Press Ctrl+C to stop\n")
 
     # Set a timeout on the socket so we can check for shutdown periodically
