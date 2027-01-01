@@ -128,39 +128,47 @@ def match_cost(model: str) -> Cost | None:
 def session_cost(path: str) -> tuple[int, float]:
     acc_tokens = 0
     acc_cost = 0.0
+    # Every content block of a reply is a line of its own and repeats the usage
+    # of the whole reply, so count each message id once.
+    replies: dict[str | int, tuple[str, tuple[int, ...]]] = {}
     with open(path, "r", encoding="utf-8", errors="replace") as f:
         for line in f.readlines():
             data: dict = json.loads(line)
             message: dict = data.get("message", {})
             usage: Usage = message.get("usage", {})
             if usage:
-                input = usage.get("input_tokens", 0)
-                output = usage.get("output_tokens", 0)
-                cache_read = usage.get("cache_read_input_tokens", 0)
-                cache_write = usage.get("cache_creation_input_tokens", 0)
-                total = input + output + cache_read + cache_write
+                tokens = (
+                    usage.get("input_tokens", 0),
+                    usage.get("output_tokens", 0),
+                    usage.get("cache_read_input_tokens", 0),
+                    usage.get("cache_creation_input_tokens", 0),
+                )
                 model = message.get("model", "")
                 assert model, "missing model"
                 if model == "<synthetic>":
                     continue
-                cost = match_cost(model)
-                if cost is None:
-                    print(
-                        f"warning: missing cost for model {model!r} in {path}, "
-                        "counting tokens but treating cost as $0",
-                        file=sys.stderr,
-                    )
-                    acc_tokens += total
-                    continue
-                input_cost = input * cost["input"]
-                output_cost = output * cost["output"]
-                cache_read_cost = cache_read * cost["cache_read"]
-                cache_write_cost = cache_write * cost["cache_write"]
-                total_cost = (
-                    input_cost + output_cost + cache_read_cost + cache_write_cost
-                )
-                acc_tokens += total
-                acc_cost += total_cost
+                reply_id = message.get("id") or len(replies)
+                if reply_id in replies:
+                    # An early line can hold a partial output count.
+                    tokens = tuple(map(max, replies[reply_id][1], tokens))
+                replies[reply_id] = (model, tokens)
+    for model, tokens in replies.values():
+        input, output, cache_read, cache_write = tokens
+        cost = match_cost(model)
+        if cost is None:
+            print(
+                f"warning: missing cost for model {model!r} in {path}, "
+                "counting tokens but treating cost as $0",
+                file=sys.stderr,
+            )
+            acc_tokens += sum(tokens)
+            continue
+        input_cost = input * cost["input"]
+        output_cost = output * cost["output"]
+        cache_read_cost = cache_read * cost["cache_read"]
+        cache_write_cost = cache_write * cost["cache_write"]
+        acc_tokens += sum(tokens)
+        acc_cost += input_cost + output_cost + cache_read_cost + cache_write_cost
     acc_cost /= 1e6
     return acc_tokens, acc_cost
 

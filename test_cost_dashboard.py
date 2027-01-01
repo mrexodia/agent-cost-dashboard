@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import claude_cost
 import cost_dashboard
 import opencode_export
 
@@ -279,6 +280,74 @@ class StandardSessionMetadataTests(unittest.TestCase):
                 cost_dashboard.analyze_jsonl_file(path)["cwd"],
                 "/workspace/pi",
             )
+
+
+class ClaudeSessionTests(unittest.TestCase):
+    def assistant_line(self, message_id, second, block, output_tokens):
+        return {
+            "type": "assistant",
+            "timestamp": f"2026-12-20T10:00:{second:02}.000Z",
+            "message": {
+                "id": message_id,
+                "role": "assistant",
+                "model": "claude-opus-4-8",
+                "content": [block],
+                "usage": {
+                    "input_tokens": 1_000,
+                    "output_tokens": output_tokens,
+                    "cache_read_input_tokens": 100_000,
+                    "cache_creation_input_tokens": 4_000,
+                },
+            },
+        }
+
+    def test_reply_is_counted_once_however_many_lines_it_takes(self):
+        text = {"type": "text", "text": "Running the tests."}
+        bash = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}
+        read = {"type": "tool_use", "id": "t2", "name": "Read", "input": {}}
+        results = [
+            {"type": "tool_result", "tool_use_id": "t1", "is_error": True},
+            {"type": "tool_result", "tool_use_id": "t2"},
+        ]
+        records = [
+            {
+                "type": "user",
+                "timestamp": "2026-12-20T10:00:00.000Z",
+                "cwd": "/workspace/app",
+                "message": {"role": "user", "content": "Run the tests"},
+            },
+            self.assistant_line("msg_1", 10, text, 1),
+            self.assistant_line("msg_1", 11, bash, 2_000),
+            self.assistant_line("msg_1", 12, read, 2_000),
+            {
+                "type": "user",
+                "timestamp": "2026-12-20T10:00:14.000Z",
+                "message": {"role": "user", "content": results},
+            },
+            self.assistant_line("msg_2", 20, text, 2_000),
+        ]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "session.jsonl"
+            path.write_text(
+                "".join(json.dumps(record) + "\n" for record in records),
+                encoding="utf-8",
+            )
+            with patch.object(cost_dashboard, "get_openrouter_cost", return_value=None):
+                stats = cost_dashboard.analyze_claude_jsonl_file(path)
+            tokens, cost = claude_cost.session_cost(str(path))
+
+        # Two replies: 1K in, 2K out, 100K cache read and 4K cache write each,
+        # at $5, $25, $0.50 and $6.25 per million.
+        self.assertEqual(stats["messages"], 2)
+        self.assertEqual(stats["output_tokens"], 4_000)
+        self.assertEqual(stats["total_tokens"], 214_000)
+        self.assertAlmostEqual(stats["cost_total"], 0.26)
+        self.assertEqual(tokens, 214_000)
+        self.assertAlmostEqual(cost, 0.26)
+        # What isn't usage is still read from every line.
+        self.assertEqual(stats["tools"]["Bash"]["errors"], 1)
+        self.assertEqual(stats["tools"]["Read"]["calls"], 1)
+        self.assertEqual(stats["llm_time"], 16.0)
 
 
 class AntigravitySessionTests(unittest.TestCase):

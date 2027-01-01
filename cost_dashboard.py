@@ -1157,11 +1157,14 @@ def analyze_claude_jsonl_file(filepath: Path) -> SessionStats:
     Types include: user, assistant, progress, file-history-snapshot, summary.
     Usage is in message.usage with input_tokens, output_tokens, cache_read_input_tokens,
     cache_creation_input_tokens. No embedded cost - compute via get_manual_cost().
+    Each content block of a reply gets its own line, and every line repeats the
+    usage of the whole reply, so usage is counted once per message id.
     """
     stats = create_session_stats()
 
     last_request_ts = None
     pending_tool_calls = {}  # tool_use id -> {"name": str, "timestamp": datetime}
+    replies = {}  # message id -> (model, tokens, timestamp, llm_delta)
     cwd = ""
 
     try:
@@ -1236,34 +1239,21 @@ def analyze_claude_jsonl_file(filepath: Path) -> SessionStats:
 
                     # Process usage data if present
                     if usage and model:
-                        input_tok = usage.get("input_tokens", 0)
-                        output_tok = usage.get("output_tokens", 0)
-                        cache_read_tok = usage.get("cache_read_input_tokens", 0)
-                        cache_write_tok = usage.get("cache_creation_input_tokens", 0)
-                        total_tok = (
-                            input_tok + output_tok + cache_read_tok + cache_write_tok
+                        tokens = (
+                            usage.get("input_tokens", 0),
+                            usage.get("output_tokens", 0),
+                            usage.get("cache_read_input_tokens", 0),
+                            usage.get("cache_creation_input_tokens", 0),
                         )
-
-                        cost = get_manual_cost(
-                            model,
-                            input_tok,
-                            output_tok,
-                            cache_read_tok,
-                            cache_write_tok,
-                        )
-
-                        record_llm_usage(
-                            stats,
-                            model,
-                            input_tok,
-                            output_tok,
-                            cache_read_tok,
-                            cache_write_tok,
-                            total_tokens=total_tok,
-                            cost=cost,
-                            ts=ts,
-                            llm_delta=llm_delta,
-                        )
+                        reply_id = msg.get("id") or len(replies)
+                        if reply_id in replies:
+                            model, first, first_ts, llm_delta = replies[reply_id]
+                            # An early line can hold a partial output count.
+                            tokens = tuple(map(max, first, tokens))
+                            replies[reply_id] = (model, tokens, first_ts, llm_delta)
+                            _record_timestamp(stats, ts)
+                        else:
+                            replies[reply_id] = (model, tokens, ts, llm_delta)
 
                     # Track tool_use calls from assistant content
                     content = msg.get("content", [])
@@ -1283,6 +1273,17 @@ def analyze_claude_jsonl_file(filepath: Path) -> SessionStats:
 
     except Exception as e:
         print(f"Error reading Claude session {filepath}: {e}")
+
+    for model, tokens, ts, llm_delta in replies.values():
+        record_llm_usage(
+            stats,
+            model,
+            *tokens,
+            total_tokens=sum(tokens),
+            cost=get_manual_cost(model, *tokens),
+            ts=ts,
+            llm_delta=llm_delta,
+        )
 
     stats["cwd"] = cwd
     return stats
